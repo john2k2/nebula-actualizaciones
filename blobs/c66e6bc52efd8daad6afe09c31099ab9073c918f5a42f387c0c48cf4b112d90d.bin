@@ -1,0 +1,190 @@
+'use strict';
+/**
+ * Reporte de fallos de la interfaz (celular, tablet, Windows, Mac, iOS y Tizen): captura los errores sin manejar,
+ * los limpia de claves, correos y rutas con nombres, y los manda al portal (/api/crash). Si no hay conexión, o la
+ * app se cierra antes de mandarlos, quedan en cola hasta la próxima vez. Se carga antes que el resto para ver
+ * también los fallos del arranque.
+ * Va como JSON: el portal rechaza envíos de texto plano entre sitios (protección de Astro), y por eso tampoco se
+ * usa sendBeacon al cerrar.
+ */
+const NebulaCrash = (() => {
+  const RELEASE_BASE = 'https://nebula.ortiz-jonathan.workers.dev';
+  // Las compilaciones de prueba de Android mandan al portal local (adb reverse), nunca a producción.
+  const DEBUG_BASE = 'http://127.0.0.1:8787';
+  const QUEUE_KEY = 'nebula_crash_queue_v1';
+  const MAX_QUEUE = 10;
+  const MAX_PER_SESSION = 5;
+  const DEV_PROFILES = new Set(['development', 'qa']);
+  // Ruido conocido: no son fallos de la app (sin conexión, cancelaciones, extensiones, avisos del navegador).
+  const NOISE = /ResizeObserver loop|Failed to fetch|NetworkError|Load failed|Network request failed|AbortError|aborted|The operation was aborted|timed? ?out|Sin conexión|chrome-extension:|moz-extension:/i;
+
+  const seen = new Set();
+  let reported = 0;
+  let runtime = null;
+  let runtimePromise = null;
+  let flushTimer = null;
+  let memoryQueue = [];
+
+  function scrub(value) {
+    return String(value ?? '')
+      .replace(/(https?:\/\/[^\s?#'"<>]+)[?#][^\s'"<>]*/gi, '$1?…')
+      .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[correo]')
+      .replace(/\b(Bearer|token|key|apikey|api_key|password|session)([=:\s]+)[^\s&'"<>]+/gi, '$1$2[clave]')
+      .replace(/\b[A-Za-z0-9_-]{32,}\b/g, '[clave]')
+      .replace(/([A-Za-z]:[\\/]+Users[\\/]+)[^\\/\s'"]+/gi, '$1…')
+      .replace(/(\/(?:Users|home)\/)[^/\s'"]+/g, '$1…');
+  }
+
+  function readQueue() {
+    try {
+      const raw = globalThis.localStorage?.getItem?.(QUEUE_KEY);
+      const parsed = raw ? JSON.parse(raw) : memoryQueue;
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return memoryQueue;
+    }
+  }
+
+  function writeQueue(list) {
+    memoryQueue = list.slice(-MAX_QUEUE);
+    try {
+      globalThis.localStorage?.setItem?.(QUEUE_KEY, JSON.stringify(memoryQueue));
+    } catch {}
+  }
+
+  function loadRuntime() {
+    if (runtimePromise) return runtimePromise;
+    // Sin la plataforma todavía cargada no se guarda el resultado: se vuelve a intentar en el próximo envío.
+    if (typeof Platform === 'undefined' || typeof Platform.runtimeInfo !== 'function') return Promise.resolve(runtime || {});
+    runtimePromise = Promise.resolve()
+      .then(() => Platform.runtimeInfo())
+      .then((info) => { runtime = info || {}; return runtime; })
+      .catch(() => { runtime = {}; return runtime; });
+    return runtimePromise;
+  }
+
+  function platform() {
+    const p = typeof Platform !== 'undefined' ? Platform : {};
+    if (p.isTizen) return 'tizen';
+    if (globalThis.document?.body?.classList?.contains?.('platform-tv')) return 'android-tv';
+    if (p.isAndroid) return 'android-phone';
+    if (p.isIos) return 'ios';
+    if (p.isMac) return 'macos';
+    return 'windows';
+  }
+
+  function version() {
+    const fromRuntime = String(runtime?.version || '').trim();
+    if (/^[0-9][0-9A-Za-z.+_-]{0,40}$/.test(fromRuntime)) return fromRuntime;
+    const label = String(globalThis.document?.getElementById?.('appVersionLabel')?.textContent || '').replace(/^v\s*/i, '').trim();
+    return /^[0-9][0-9A-Za-z.+_-]{0,40}$/.test(label) ? label : '0';
+  }
+
+  function device() {
+    const agent = String(globalThis.navigator?.userAgent || '');
+    const inside = agent.match(/\(([^)]+)\)/)?.[1] || '';
+    return scrub(inside).slice(0, 110);
+  }
+
+  function deviceId() {
+    const fromRuntime = String(runtime?.deviceUid || '');
+    if (fromRuntime) return fromRuntime;
+    try {
+      return String(globalThis.localStorage?.getItem?.('nebula_device_uid_v1') || '');
+    } catch {
+      return '';
+    }
+  }
+
+  /** Dónde mandar: producción en las apps publicadas; nada (o el portal local) en las de prueba. */
+  function endpoint() {
+    if (runtime?.debug === true) return `${DEBUG_BASE}/api/crash`;
+    if (DEV_PROFILES.has(String(runtime?.profile || ''))) {
+      const custom = typeof Store !== 'undefined' ? String(Store?.settings?.accountApiUrl || '').trim() : '';
+      return /^(?:https:\/\/|http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?(?:\/|$))/i.test(custom) ? `${custom.replace(/\/+$/, '')}/api/crash` : null;
+    }
+    return `${RELEASE_BASE}/api/crash`;
+  }
+
+  /** Guarda un fallo en la cola. Devuelve false si es ruido, repetido o ya se reportaron demasiados. */
+  function capture(kind, message, stack) {
+    const text = String(message || '').trim();
+    const trace = String(stack || '');
+    if (!text || (text === 'Script error.' && !trace) || NOISE.test(text) || NOISE.test(trace.split('\n')[1] || '')) return false;
+    const key = `${kind}|${text}|${trace.split('\n').find((line) => /\sat\s|@/.test(line)) || ''}`;
+    if (seen.has(key) || reported >= MAX_PER_SESSION) return false;
+    seen.add(key);
+    reported++;
+    const queue = readQueue();
+    queue.push({ kind, message: scrub(text).slice(0, 500), stack: scrub(trace).slice(0, 6000), at: Date.now() });
+    writeQueue(queue);
+    scheduleFlush();
+    return true;
+  }
+
+  function scheduleFlush(delay = 2000) {
+    if (flushTimer !== null || typeof setTimeout !== 'function') return;
+    flushTimer = setTimeout(() => { flushTimer = null; flush().catch(() => {}); }, delay);
+  }
+
+  function payload(queue) {
+    return JSON.stringify({
+      reports: queue.map((item) => ({
+        kind: item.kind,
+        message: item.message,
+        stack: item.stack,
+        platform: platform(),
+        version: version(),
+        device: device(),
+        deviceId: deviceId(),
+      })),
+    });
+  }
+
+  /** Manda la cola. Se descarta lo enviado (también si el portal lo rechaza por mal formado); se conserva sin red. */
+  async function flush() {
+    const queue = readQueue();
+    if (!queue.length || typeof fetch !== 'function') return { ok: false, sent: 0 };
+    await loadRuntime();
+    const url = endpoint();
+    if (!url) return { ok: false, sent: 0 };
+    const batch = queue.slice(0, MAX_QUEUE);
+    try {
+      const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: payload(batch) });
+      if (res.status === 429 || res.status >= 500) return { ok: false, sent: 0 };
+      writeQueue(readQueue().filter((item) => !batch.some((sent) => sent.at === item.at && sent.message === item.message)));
+      return { ok: res.ok, sent: batch.length };
+    } catch {
+      return { ok: false, sent: 0 };
+    }
+  }
+
+  function describe(reason) {
+    // Por su forma y no con instanceof: un error de otro marco (tráiler, reproductor) no es «instanceof Error» aquí.
+    if (reason instanceof Error || (reason && typeof reason.message === 'string' && typeof reason.name === 'string')) return { message: `${reason.name || 'Error'}: ${reason.message}`, stack: reason.stack || '', network: reason.isNetwork === true };
+    if (reason && typeof reason === 'object') return { message: String(reason.message || JSON.stringify(reason).slice(0, 300)), stack: String(reason.stack || ''), network: reason.isNetwork === true };
+    return { message: String(reason), stack: '', network: false };
+  }
+
+  function install() {
+    if (typeof globalThis.addEventListener !== 'function') return;
+    globalThis.addEventListener('error', (event) => {
+      // Un recurso que no cargó (imagen, póster) también dispara «error», pero no es un fallo de la app.
+      if (!event || (event.target && event.target !== globalThis && !event.error)) return;
+      const error = event.error;
+      const message = error ? describe(error).message : String(event.message || '');
+      const stack = error?.stack || (event.filename ? `at ${event.filename}:${event.lineno || 0}:${event.colno || 0}` : '');
+      capture('js', message, stack);
+    }, true);
+    globalThis.addEventListener('unhandledrejection', (event) => {
+      const info = describe(event?.reason);
+      if (!info.network) capture('promise', info.message, info.stack);
+    });
+    // Al esconder la app (celular) se intenta mandar lo que haya; lo que no llegue sale en la próxima apertura.
+    globalThis.document?.addEventListener?.('visibilitychange', () => { if (globalThis.document.hidden && readQueue().length) flush().catch(() => {}); });
+    loadRuntime().then(() => { if (readQueue().length) scheduleFlush(4000); });
+  }
+
+  install();
+  return { capture, flush, scrub, report: (error, kind = 'js') => { const info = describe(error); return capture(kind, info.message, info.stack); } };
+})();
