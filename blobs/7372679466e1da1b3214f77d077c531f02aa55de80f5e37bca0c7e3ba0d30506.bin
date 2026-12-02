@@ -1,0 +1,62 @@
+'use strict';
+// The sole renderer entry point that knows Electron's preload and browser storage.
+const isMacDesktop=/Mac/i.test(navigator.platform||'')||/Mac OS X/i.test(navigator.userAgent||'');
+const checkProfileKey=key=>{if(key!=='nebula_store_v1'&&key!=='movp_clone_store_v1')throw Error('Clave de perfil inválida');};
+// Guardar el perfil no congela la ventana: los cambios van en segundo plano, de a uno y solo el más nuevo
+// (NebulaCore.createProfileWriter). Con un preload anterior, sin la vía asíncrona, cada guardado espera como antes.
+const profileWriter=typeof window.bridge.profileWriteAsync==='function'?NebulaCore.createProfileWriter({
+  writeAsync:value=>window.bridge.profileWriteAsync(value),
+  writeSync:value=>window.bridge.profileWrite(value),
+  onError:()=>showProfileSaveNotice(),
+}):null;
+function showProfileSaveNotice(){
+  const node=document.getElementById('toast');if(!node)return;
+  const message='No se pudieron guardar tus últimos cambios. Nébula lo reintenta sola; si sigue pasando, revisa el espacio disponible.';
+  node.classList.remove('toast-rich');node.textContent=message;node.classList.remove('hidden');
+  setTimeout(()=>{if(node.textContent===message)node.classList.add('hidden');},8000);
+}
+// Exportar e importar trabajan sobre la base: primero se guarda lo pendiente. Después de importar, lo que no
+// se llegó a mandar es del perfil anterior y no debe pisar el respaldo.
+const desktopBridge=profileWriter?{...window.bridge,
+  profileExport:async()=>{await profileWriter.flush().catch(()=>{});return window.bridge.profileExport();},
+  profileImport:async value=>{await profileWriter.flush().catch(()=>{});const result=await window.bridge.profileImport(value);profileWriter.discard();return result;},
+}:window.bridge;
+// createWindowsPlatform devuelve un objeto congelado: isMac se incorpora al crearlo
+// (asignarlo después lanzaba TypeError en modo estricto y nunca se aplicaba platform-mac).
+const Platform = Object.freeze({...NebulaWindows.createWindowsPlatform(desktopBridge, {
+  read: key => {
+    checkProfileKey(key);
+    profileWriter?.flushSync(); // la lectura tiene que ver lo último entregado
+    return window.bridge.profileRead(localStorage.getItem(key)||localStorage.getItem('movp_clone_store_v1'));
+  },
+  // Guardado inmediato (perfiles, importar, restablecer): lanza si falla, como siempre.
+  write: (key, value) => {
+    checkProfileKey(key);
+    if(profileWriter)profileWriter.writeNow(value);else window.bridge.profileWrite(value);
+  },
+  ...(profileWriter?{writeLater:(key,value)=>{checkProfileKey(key);profileWriter.push(value);}}:{}),
+}),...(isMacDesktop?{isMac:true}:{})});
+if(profileWriter){
+  // Al cerrar o recargar la ventana se guarda lo pendiente en forma bloqueante. Lo que se guarde durante el mismo
+  // cierre (el reproductor guarda la posición en su propio beforeunload) también se escribe en el acto.
+  window.addEventListener('beforeunload',()=>{
+    try{profileWriter.flushSync();}catch{}
+    profileWriter.writeThrough(true);
+    setTimeout(()=>profileWriter.writeThrough(false),0); // si el cierre se cancela, se vuelve al segundo plano
+  });
+  window.addEventListener('pagehide',()=>{try{profileWriter.flushSync();}catch{}});
+  // Al salir de la app, el proceso principal pide guardar lo pendiente antes de apagar los servicios.
+  window.bridge.onProfileFlush?.(()=>profileWriter.flush());
+}
+// Roboto del sistema Nébula (canvas «Nébula · pantallas»), solo en escritorio: Android, iOS y Tizen no cargan este archivo.
+{const font=document.createElement('link');font.rel='stylesheet';font.href='roboto.css';document.head.appendChild(font);}
+if(isMacDesktop){
+  const markMac=()=>document.body?.classList.add('platform-mac');
+  if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',markMac);else markMac();
+}
+window.addEventListener('error',event=>{
+  if(String(event.message).includes('[PROFILE]')){
+    const show=()=>{document.getElementById('bootSplash')?.remove();document.getElementById('content').textContent='No se pudo abrir o guardar el perfil. Tus archivos anteriores se conservaron. Cierra Nébula y revisa el espacio disponible antes de reintentar.';};
+    if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',show);else show();
+  }
+});
